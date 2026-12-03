@@ -7,6 +7,7 @@ struct SettingsView: View {
     @EnvironmentObject private var queue: UploadQueue
     @EnvironmentObject private var preferences: BackupPreferences
     @EnvironmentObject private var albums: PhotoAlbumStore
+    @EnvironmentObject private var dailyBudget: DailyUploadTracker
     @EnvironmentObject private var automaticBackup: AutomaticBackupCoordinator
 
     let showTutorial: () -> Void
@@ -123,11 +124,49 @@ struct SettingsView: View {
     private var backupSection: some View {
         Section {
             Toggle("Automatic Backup", isOn: $preferences.automaticBackup)
+            Picker("Media Types", selection: $preferences.mediaFilter) {
+                ForEach(BackupMediaFilter.allCases) { option in Text(option.title).tag(option) }
+            }
+            Toggle("Only Back Up After Date", isOn: $preferences.backupFromDateEnabled)
+            if preferences.backupFromDateEnabled {
+                DatePicker("Start Date", selection: $preferences.backupFromDate, displayedComponents: [.date, .hourAndMinute])
+                Button("Set to Now") {
+                    preferences.backupFromDate = Date()
+                }
+            }
             Picker("Use Connection", selection: $preferences.connection) {
                 ForEach(BackupConnection.allCases) { option in Text(option.title).tag(option) }
             }
             if let reason = queue.networkPauseReason {
                 Label(reason, systemImage: "wifi.exclamationmark")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+            Toggle("Only While Charging", isOn: $preferences.onlyWhileCharging)
+            if !preferences.onlyWhileCharging {
+                Picker("Minimum Battery", selection: $preferences.minimumBatteryPercent) {
+                    ForEach(PowerPolicy.minimumBatteryChoices, id: \.self) { level in
+                        Text(level == 0 ? "Off" : "\(level)%").tag(level)
+                    }
+                }
+            }
+            if let reason = queue.powerPauseReason {
+                Label(reason, systemImage: "battery.25")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+            Picker("Daily Upload Limit", selection: $preferences.dailyUploadLimitBytes) {
+                ForEach(DailyUploadBudget.limitChoices, id: \.self) { limit in
+                    Text(DailyUploadBudget.label(for: limit)).tag(limit)
+                }
+            }
+            if preferences.dailyUploadLimitBytes > 0 {
+                Text("Uploaded today: \(DailyUploadBudget.formatBytes(dailyBudget.usedTodayBytes)) of \(DailyUploadBudget.formatBytes(preferences.dailyUploadLimitBytes))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let reason = queue.dailyLimitPauseReason {
+                Label(reason, systemImage: "speedometer")
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
@@ -139,6 +178,7 @@ struct SettingsView: View {
             Toggle("Storage Saver", isOn: $preferences.storageSaver)
             Toggle("Count Against Storage Quota", isOn: $preferences.useQuota)
             Toggle("Back Up Live Photo Motion", isOn: $preferences.backUpLivePhotoMotion)
+            Toggle("Back Up Edited Photo Originals", isOn: $preferences.backUpEditedPhotoOriginals)
             Toggle("Add to Matching Albums", isOn: $preferences.albumsFromLibrary)
             Toggle("Back Up Portrait Originals", isOn: $preferences.backUpPortraitOriginals)
             Toggle("Back Up Video Originals", isOn: $preferences.backUpVideoOriginals)
@@ -150,6 +190,12 @@ struct SettingsView: View {
 
     private static let backupHelp: [HelpDisclosure.Point] = [
         .init("Automatic Backup", "backs up new photos in your selected albums on its own."),
+        .init("Media Types and Only Back Up After Date", "limit which photos and videos in your albums and picked folders get backed up.",
+              ["What is already backed up stays as it is."]),
+        .init("Only While Charging and Minimum Battery", "pause automatic and background backups until the iPhone is plugged in, or charged enough."),
+        .init("Daily Upload Limit", "caps how much is uploaded each day.",
+              ["Only bytes actually uploaded count; photos already in Google Photos don't.",
+               "Uploads resume on their own the next day."]),
         .init("Simultaneous Uploads", "how many items upload at once.",
               ["Each one keeps a full-size copy on the iPhone while it runs; 2 suits most phones."]),
         .init("Storage Saver", "Google Photos makes files smaller."),
@@ -157,6 +203,9 @@ struct SettingsView: View {
               ["The Google Photos app may still label them “Storage saver”; the file size shows the real quality."]),
         .init("Back Up Live Photo Motion", "a Live Photo plays as one in Google Photos, and its Free up space can remove it.",
               ["A few MB per Live Photo.", "Live Photos backed up earlier get their motion in the background."]),
+        .init("Back Up Edited Photo Originals", "also uploads the unedited original of every photo you edited.",
+              ["Each edited photo appears twice in Google Photos.",
+               "For only Portrait photos with depth, use Back Up Portrait Originals instead."]),
         .init("Add to Matching Albums", "puts each upload in a Google Photos album named after its album, or its folder.",
               ["Photos backed up earlier aren't moved."]),
         .init("Back Up Portrait Originals", "also uploads the original of an edited Portrait photo, so you can change its focus after downloading it.",
@@ -249,7 +298,8 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            HelpDisclosure(title: "What this does", points: Self.keepAliveHelp)
+            Toggle("Wake on Location Change", isOn: $preferences.significantLocationWake)
+            HelpDisclosure(title: "What these options do", points: Self.keepAliveHelp)
         } header: {
             Text("Background")
         }
@@ -263,6 +313,8 @@ struct SettingsView: View {
         .init("Battery", "it uses more; leaving the phone charging works best.",
               ["Each run stops itself after 12 hours."]),
         .init("Turned off", "the screen stays on while a backup runs with the app open, since locking the phone would pause it."),
+        .init("Wake on Location Change", "lets iOS wake the app when you travel or get home, to find and upload new photos.",
+              ["Needs Always location permission; the location itself is ignored."]),
     ]
 
     private var automationSection: some View {

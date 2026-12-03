@@ -24,6 +24,15 @@ final class AutomaticBackupCoordinator: ObservableObject {
     nonisolated static func resolveTaskIdentifier(permitted: [String]) -> String {
         permitted.first { $0.hasSuffix(".background-backup") && !$0.hasSuffix("*") } ?? builtTaskIdentifier
     }
+
+    nonisolated static let refreshTaskIdentifier: String = resolveRefreshTaskIdentifier(
+        permitted: Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []
+    )
+    nonisolated static let builtRefreshTaskIdentifier = "com.g8row.photosbackup.background-refresh"
+
+    nonisolated static func resolveRefreshTaskIdentifier(permitted: [String]) -> String {
+        permitted.first { $0.hasSuffix(".background-refresh") && !$0.hasSuffix("*") } ?? builtRefreshTaskIdentifier
+    }
     private nonisolated static let logger = Logger(subsystem: "com.g8row.photosbackup", category: "automatic-backup")
 
     /// How many sources one background enqueue pass may append. This bounds
@@ -51,6 +60,13 @@ final class AutomaticBackupCoordinator: ObservableObject {
     /// requeue unfinished work and return the dialog.
     static let shortcutBudget: TimeInterval = 22
 
+    /// Budget for a short `BGAppRefreshTask` or significant-location wake:
+    /// scan for new photos and hand prepared PUTs to `nsurlsessiond`.
+    static let refreshBudget: TimeInterval = 20
+
+    /// Minimum gap between significant-location-change background wakes.
+    private static let minimumLocationWakeInterval: TimeInterval = 15 * 60
+
     /// When the pending processing request was submitted, so the log can say
     /// how long iOS took to honour it.
     static let lastRequestSubmittedKey = "diagnostics.scheduler.lastSubmittedAt"
@@ -69,15 +85,21 @@ final class AutomaticBackupCoordinator: ObservableObject {
     private let preferences: BackupPreferences
     private let albums: PhotoAlbumStore
     private let network: NetworkPolicyMonitor
+    private let power: PowerPolicyMonitor
+    let dailyBudget: DailyUploadTracker
     private let libraryChanges: PhotoLibraryChangeTracker
 
     private var registered = false
+    private var refreshRegistered = false
     private var ranForegroundBackup = false
     private var isForeground = true
     private var shouldRunAfterActivation = false
     private var backgroundOperation: Task<Void, Never>?
+    private var backgroundRunID: UUID?
     private var foregroundOperation: Task<Void, Never>?
     private var foregroundRunID: UUID?
+    private let locationWake = SignificantLocationWakeMonitor()
+    private var lastLocationWakeAt = Date.distantPast
     /// The scheduling outcome last written to the event log. `updateSchedule`
     /// runs on every background transition, and logging each resubmission would
     /// push the entries a report needs out of the timeline.
@@ -90,6 +112,9 @@ final class AutomaticBackupCoordinator: ObservableObject {
     /// A refused or expired request is not retried for a minute, so a queue
     /// that changes every second does not resubmit every second.
     private var continuedRetryAfter: Date?
+    /// When the queue last paused transiently while a continued backup ran.
+    private var continuedUnwantedSince: Date?
+    private var continuedGraceCheck: Task<Void, Never>?
     /// The run-history record of the time spent in the background under it.
     private var continuedRun: (id: UUID, settledBefore: Int)?
     /// The opt-in SideStore-style keep-alive: silent audio or coarse location
@@ -118,6 +143,8 @@ final class AutomaticBackupCoordinator: ObservableObject {
          preferences: BackupPreferences,
          albums: PhotoAlbumStore,
          network: NetworkPolicyMonitor,
+         power: PowerPolicyMonitor? = nil,
+         dailyBudget: DailyUploadTracker? = nil,
          libraryChanges: PhotoLibraryChangeTracker? = nil) {
         self.photos = photos
         self.account = account
@@ -125,19 +152,33 @@ final class AutomaticBackupCoordinator: ObservableObject {
         self.preferences = preferences
         self.albums = albums
         self.network = network
+        self.power = power ?? PowerPolicyMonitor()
+        self.dailyBudget = dailyBudget ?? DailyUploadTracker()
         self.libraryChanges = libraryChanges ?? PhotoLibraryChangeTracker()
         queue.followUpSources = { [weak self] source in
             self?.followUps(after: source) ?? []
+        }
+        queue.onBytesUploaded = { [weak self] bytes in
+            self?.recordUploadedBytes(bytes)
         }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) { setUpContinuedBackup() }
         #endif
         keepAlive.onLost = { [weak self] reason in self?.keepAliveLost(reason) }
+        keepAlive.onSuspended = { [weak self] reason in self?.keepAliveSuspended(reason) }
+        keepAlive.onResumed = { [weak self] in self?.keepAliveResumed() }
+        keepAlive.onLocationAuthorized = { [weak self] in
+            self?.keepAliveRetryAfter = nil
+            self?.refreshKeepAlive()
+        }
         keepAliveObservation = queue.objectWillChange
             .throttle(for: .seconds(1), scheduler: DispatchQueue.main, latest: true)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in self?.refreshKeepAlive() }
             }
+
+        locationWake.onLocationWake = { [weak self] in self?.handleSignificantLocationWake() }
+        locationWake.onAuthorizationChange = { [weak self] _ in self?.updateSignificantLocationWake() }
 
         registered = BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.taskIdentifier,
@@ -155,6 +196,18 @@ final class AutomaticBackupCoordinator: ObservableObject {
             task.expirationHandler = { window.expire() }
             Task { @MainActor [weak self] in self?.begin(task, window: window) }
         }
+        refreshRegistered = BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: Self.refreshTaskIdentifier,
+            using: nil
+        ) { [weak self] task in
+            guard let task = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            let window = BackgroundWindow()
+            task.expirationHandler = { window.expire() }
+            Task { @MainActor [weak self] in self?.beginRefresh(task, window: window) }
+        }
         let declared = (Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? [])
             .joined(separator: ", ")
         if !registered {
@@ -164,7 +217,12 @@ final class AutomaticBackupCoordinator: ObservableObject {
                 level: .error
             )
         } else {
-            DiagnosticEventLog.shared.record("scheduler", "Registered the background task handler for \(Self.taskIdentifier); Info.plist declares \(declared)")
+            DiagnosticEventLog.shared.record(
+                "scheduler",
+                "Registered background task handlers (\(Self.taskIdentifier)"
+                    + (refreshRegistered ? ", \(Self.refreshTaskIdentifier)" : "")
+                    + "); Info.plist declares \(declared)"
+            )
         }
     }
 
@@ -176,10 +234,14 @@ final class AutomaticBackupCoordinator: ObservableObject {
         await queueEditedVersionsOnce()
         await queueEditBasesOnce()
         await queueVideoOriginals()
+        await queuePhotoOriginals()
         await queueLivePhotoMotion()
         await queuePortraitOriginals()
         applyNetworkPolicy()
+        applyPowerPolicy()
+        applyDailyLimitPolicy()
         updateSchedule()
+        updateSignificantLocationWake()
         runForegroundBackupIfNeeded()
         refreshContinuedBackup()
         refreshKeepAlive()
@@ -195,10 +257,43 @@ final class AutomaticBackupCoordinator: ObservableObject {
         runForegroundBackupIfNeeded()
     }
 
+    func powerDidChange() {
+        applyPowerPolicy()
+        runForegroundBackupIfNeeded()
+    }
+
+    func powerPreferenceDidChange() {
+        applyPowerPolicy()
+        updateSchedule()
+        runForegroundBackupIfNeeded()
+    }
+
+    func dailyUploadLimitDidChange() {
+        applyDailyLimitPolicy()
+        runForegroundBackupIfNeeded()
+    }
+
+    func editedPhotoOriginalsPreferenceDidChange() {
+        Task { await queuePhotoOriginals() }
+    }
+
+    func significantLocationWakePreferenceDidChange() {
+        if preferences.significantLocationWake {
+            locationWake.requestAlwaysAuthorizationIfNeeded()
+        }
+        updateSignificantLocationWake()
+    }
+
+    private func updateSignificantLocationWake() {
+        let shouldMonitor = preferences.significantLocationWake && scheduleBlocker == nil
+        locationWake.setEnabled(shouldMonitor)
+    }
+
     func backupConfigurationDidChange() {
         cancelForegroundScan()
         ranForegroundBackup = false
         updateSchedule()
+        updateSignificantLocationWake()
         runForegroundBackupIfNeeded()
     }
 
@@ -207,11 +302,13 @@ final class AutomaticBackupCoordinator: ObservableObject {
         ranForegroundBackup = false
         queue.activateAccount(account.status.email)
         updateSchedule()
+        updateSignificantLocationWake()
         runForegroundBackupIfNeeded()
         Task {
             await queueEditedVersionsOnce()
             await queueEditBasesOnce()
             await queueVideoOriginals()
+            await queuePhotoOriginals()
             await queueLivePhotoMotion()
             await queuePortraitOriginals()
         }
@@ -241,7 +338,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         // A motion, edit-base or video-original row is itself a follow-up and has none of its
         // own. Checked before the fetch, which is the expensive part.
         guard case .asset(let identifier) = source,
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: .includingBurstFrames).firstObject
         else { return [] }
         var followUps: [MediaSource] = []
         if preferences.backUpLivePhotoMotion, asset.mediaSubtypes.contains(.photoLive) {
@@ -255,8 +352,13 @@ final class AutomaticBackupCoordinator: ObservableObject {
         if MediaExporter.hasEditBase(asset) {
             followUps.append(.editBase(localIdentifier: identifier))
         }
+        // Video originals stay behind Back Up Video Originals (off by default)
+        // in this fork; upstream queues them always.
         if preferences.backUpVideoOriginals, MediaExporter.hasVideoOriginal(asset) {
             followUps.append(.videoOriginal(localIdentifier: identifier))
+        }
+        if preferences.backUpEditedPhotoOriginals, MediaExporter.hasPhotoOriginal(asset) {
+            followUps.append(.photoOriginal(localIdentifier: identifier))
         }
         return followUps
     }
@@ -274,7 +376,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         }
         let bases = await Task.detached(priority: .utility) { () -> [MediaSource] in
             var found: [MediaSource] = []
-            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil).enumerateObjects { asset, _, _ in
+            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: .includingBurstFrames).enumerateObjects { asset, _, _ in
                 if MediaExporter.hasEditBase(asset) { found.append(.editBase(localIdentifier: asset.localIdentifier)) }
             }
             return found
@@ -305,7 +407,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         guard !identifiers.isEmpty else { return }
         let (read, originals) = await Task.detached(priority: .utility) { () -> (Int, [MediaSource]) in
             var found: [MediaSource] = []
-            let assets = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: .includingBurstFrames)
             assets.enumerateObjects { asset, _, _ in
                 if MediaExporter.hasVideoOriginal(asset) { found.append(.videoOriginal(localIdentifier: asset.localIdentifier)) }
             }
@@ -320,6 +422,23 @@ final class AutomaticBackupCoordinator: ObservableObject {
         )
     }
 
+    /// Whether a re-upload may run: Allow Re-upload is on, and uploads do not
+    /// count against storage quota. Under quota a re-upload is committed as a
+    /// device that uses storage, which is what it exists to get away from, so
+    /// it is refused like the desktop app refuses it. The buttons are hidden or
+    /// disabled in both cases; this keeps any other caller from starting one.
+    var canReupload: Bool { preferences.allowReupload && !preferences.useQuota }
+
+    func reuploadSelectedAlbums() async -> ManualRunOutcome {
+        guard canReupload else { return noteManual(.reupload, .nothingToDo) }
+        guard !preferences.selectedAlbumIDs.isEmpty else { return noteManual(.reupload, .noAlbumsSelected) }
+        await albums.refresh()
+        guard albums.canRead else { return noteManual(.reupload, .noLibraryAccess) }
+        let sources = await albums.sources(
+            for: preferences.selectedAlbumIDs,
+            mediaFilter: preferences.mediaFilter,
+            cutoffDate: preferences.backupCutoffDate
+        )
     /// Queue the motion of every Live Photo remembered as backed up whose motion
     /// is not recorded yet, including those backed up before motion was
     /// supported. Runs at each start: the enqueue skips rows already tracked, so
@@ -336,7 +455,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         guard !identifiers.isEmpty else { return }
         let motions = await Task.detached(priority: .utility) { () -> [MediaSource] in
             var found: [MediaSource] = []
-            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil).enumerateObjects { asset, _, _ in
+            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: .includingBurstFrames).enumerateObjects { asset, _, _ in
                 if asset.mediaSubtypes.contains(.photoLive) {
                     found.append(.livePhotoMotion(localIdentifier: asset.localIdentifier))
                 }
@@ -373,7 +492,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         guard !identifiers.isEmpty else { return }
         let originals = await Task.detached(priority: .utility) { () -> [MediaSource] in
             var found: [MediaSource] = []
-            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil).enumerateObjects { asset, _, _ in
+            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: .includingBurstFrames).enumerateObjects { asset, _, _ in
                 if MediaExporter.mayHavePortraitDepth(asset) {
                     found.append(.portraitOriginal(localIdentifier: asset.localIdentifier))
                 }
@@ -409,7 +528,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         }
         let edited = await Task.detached(priority: .utility) { () -> [MediaSource] in
             var found: [MediaSource] = []
-            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil).enumerateObjects { asset, _, _ in
+            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: .includingBurstFrames).enumerateObjects { asset, _, _ in
                 if asset.hasAdjustments { found.append(.asset(localIdentifier: asset.localIdentifier)) }
             }
             return found
@@ -457,10 +576,12 @@ final class AutomaticBackupCoordinator: ObservableObject {
     func applicationDidBecomeActive() {
         isForeground = true
         finishContinuedRun(success: true, ending: "the app was opened")
+        queue.setBackgroundTransferLimit(nil)
         queue.setMaxConcurrent(preferences.concurrentUploads)
         queue.setPreparationGuardArmed(true)
         queue.setICloudDownloadsAllowed(true)
         queue.resumeSystemWork()
+        applyDailyLimitPolicy()
         if shouldRunAfterActivation {
             shouldRunAfterActivation = false
             ranForegroundBackup = false
@@ -480,8 +601,32 @@ final class AutomaticBackupCoordinator: ObservableObject {
         queue.setNetworkAccess(allowed: decision.allowsUploads, pauseReason: decision.pauseReason)
     }
 
+    func applyPowerPolicy() {
+        let decision = PowerPolicy.decision(
+            onlyWhileCharging: preferences.onlyWhileCharging,
+            minimumBatteryPercent: preferences.minimumBatteryPercent,
+            status: power.status
+        )
+        queue.setPowerAccess(allowed: decision.allowsUploads, pauseReason: decision.pauseReason)
+    }
+
+    func applyDailyLimitPolicy(now: Date = Date()) {
+        dailyBudget.refreshDay(now: now)
+        let decision = DailyUploadBudget.decision(
+            limitBytes: preferences.dailyUploadLimitBytes,
+            usedTodayBytes: dailyBudget.usedTodayBytes
+        )
+        queue.setDailyLimitAccess(allowed: decision.allowsUploads, pauseReason: decision.pauseReason)
+    }
+
+    private func recordUploadedBytes(_ bytes: Int64) {
+        dailyBudget.recordUploaded(bytes: bytes)
+        applyDailyLimitPolicy()
+    }
+
     func updateSchedule() {
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.refreshTaskIdentifier)
         guard registered else {
             noteSchedule("unregistered", "No background window requested: the task handler is not registered", level: .error)
             return
@@ -493,20 +638,27 @@ final class AutomaticBackupCoordinator: ObservableObject {
 
         let request = BGProcessingTaskRequest(identifier: Self.taskIdentifier)
         request.requiresNetworkConnectivity = true
-        request.requiresExternalPower = false
+        request.requiresExternalPower = preferences.onlyWhileCharging
         request.earliestBeginDate = Date(timeIntervalSinceNow: Self.processingRequestDelay)
         do {
             try BGTaskScheduler.shared.submit(request)
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastRequestSubmittedKey)
             Self.logger.info("Scheduled the next automatic-backup processing request")
+            let powerDetail = preferences.onlyWhileCharging ? ", while charging" : ""
             noteSchedule(
-                "scheduled",
-                "Requested a background processing window: earliest in 15 minutes, with a network connection. iOS chooses the actual time, often overnight while charging."
+                "scheduled:\(preferences.onlyWhileCharging)",
+                "Requested a background processing window: earliest in 15 minutes, with a network connection\(powerDetail). iOS chooses the actual time, often overnight while charging."
             )
         } catch {
             let explanation = Self.explainSchedulingError(error)
             Self.logger.error("Could not schedule automatic backup: \(explanation, privacy: .public)")
             noteSchedule("failed: \(explanation)", "Could not request a background window: \(explanation)", level: .error)
+        }
+
+        if refreshRegistered {
+            let refresh = BGAppRefreshTaskRequest(identifier: Self.refreshTaskIdentifier)
+            refresh.earliestBeginDate = Date(timeIntervalSinceNow: Self.processingRequestDelay)
+            try? BGTaskScheduler.shared.submit(refresh)
         }
     }
 
@@ -582,12 +734,18 @@ final class AutomaticBackupCoordinator: ObservableObject {
     }
 
     private func runForegroundBackupIfNeeded() {
+        dailyBudget.refreshDay()
         guard isForeground,
               !ranForegroundBackup,
               shouldSchedule,
               !queue.isUserPaused,
               account.status.isUsable,
-              preferences.connection.decision(for: network.status).allowsUploads else { return }
+              preferences.connection.decision(for: network.status).allowsUploads,
+              PowerPolicy.decision(onlyWhileCharging: preferences.onlyWhileCharging,
+                                   minimumBatteryPercent: preferences.minimumBatteryPercent,
+                                   status: power.status).allowsUploads,
+              DailyUploadBudget.decision(limitBytes: preferences.dailyUploadLimitBytes,
+                                         usedTodayBytes: dailyBudget.usedTodayBytes).allowsUploads else { return }
 
         ranForegroundBackup = true
         let runID = UUID()
@@ -598,7 +756,11 @@ final class AutomaticBackupCoordinator: ObservableObject {
             let run = AutomaticBackupRunHistory.started(.foreground, context: self.executionContext())
             await self.albums.refresh()
             if self.albums.canRead, !Task.isCancelled {
-                let sources = await self.albums.sources(for: self.preferences.selectedAlbumIDs)
+                let sources = await self.albums.sources(
+                    for: self.preferences.selectedAlbumIDs,
+                    mediaFilter: self.preferences.mediaFilter,
+                    cutoffDate: self.preferences.backupCutoffDate
+                )
                 if !Task.isCancelled { await self.performForegroundBackup(sources) }
             } else {
                 // Access was refused or not decided yet. Release the once-per
@@ -665,7 +827,8 @@ final class AutomaticBackupCoordinator: ObservableObject {
     /// Any condition that stops the queue starting new work. Polling past one
     /// of these makes no progress and only keeps the main actor awake.
     private var isPausedForAnyReason: Bool {
-        queue.isUserPaused || queue.networkPauseReason != nil || queue.systemPauseReason != nil
+        queue.isUserPaused || queue.networkPauseReason != nil || queue.powerPauseReason != nil
+            || queue.dailyLimitPauseReason != nil || queue.systemPauseReason != nil
     }
 
     /// The result of a manual "Back Up Now" or "Re-check Backups", so the UI can
@@ -685,7 +848,11 @@ final class AutomaticBackupCoordinator: ObservableObject {
         guard !preferences.selectedAlbumIDs.isEmpty else { return noteManual(.manual, .noAlbumsSelected) }
         await albums.refresh()
         guard albums.canRead else { return noteManual(.manual, .noLibraryAccess) }
-        let sources = await albums.sources(for: preferences.selectedAlbumIDs)
+        let sources = await albums.sources(
+            for: preferences.selectedAlbumIDs,
+            mediaFilter: preferences.mediaFilter,
+            cutoffDate: preferences.backupCutoffDate
+        )
         // Released before the count is taken, not inside the run, so a retried
         // failure is part of the number the user is shown. A failed row already
         // tracks its source, so `enqueue` cannot count it a second time.
@@ -704,7 +871,11 @@ final class AutomaticBackupCoordinator: ObservableObject {
         guard !preferences.selectedAlbumIDs.isEmpty else { return noteManual(.recheck, .noAlbumsSelected) }
         await albums.refresh()
         guard albums.canRead else { return noteManual(.recheck, .noLibraryAccess) }
-        let sources = await albums.sources(for: preferences.selectedAlbumIDs)
+        let sources = await albums.sources(
+            for: preferences.selectedAlbumIDs,
+            mediaFilter: preferences.mediaFilter,
+            cutoffDate: preferences.backupCutoffDate
+        )
         guard !sources.isEmpty else { return noteManual(.recheck, .nothingToDo) }
         // A failed row is not in the completion ledger, so `reverify` cannot see
         // it — and as a tracked row it blocks its own source from being enqueued
@@ -721,19 +892,15 @@ final class AutomaticBackupCoordinator: ObservableObject {
     /// "Re-upload Selected Albums". Uploads the selection again even where
     /// Google already holds the files, so existing backups are committed under
     /// the storage settings in force now.
-    /// Whether a re-upload may run: Allow Re-upload is on, and uploads do not
-    /// count against storage quota. Under quota a re-upload is committed as a
-    /// device that uses storage, which is what it exists to get away from, so
-    /// it is refused like the desktop app refuses it. The buttons are hidden or
-    /// disabled in both cases; this keeps any other caller from starting one.
-    var canReupload: Bool { preferences.allowReupload && !preferences.useQuota }
-
     func reuploadSelectedAlbums() async -> ManualRunOutcome {
-        guard canReupload else { return noteManual(.reupload, .nothingToDo) }
         guard !preferences.selectedAlbumIDs.isEmpty else { return noteManual(.reupload, .noAlbumsSelected) }
         await albums.refresh()
         guard albums.canRead else { return noteManual(.reupload, .noLibraryAccess) }
-        let sources = await albums.sources(for: preferences.selectedAlbumIDs)
+        let sources = await albums.sources(
+            for: preferences.selectedAlbumIDs,
+            mediaFilter: preferences.mediaFilter,
+            cutoffDate: preferences.backupCutoffDate
+        )
         guard !sources.isEmpty else { return noteManual(.reupload, .nothingToDo) }
         // Same reason as Re-check: a failed row would otherwise block its source.
         queue.retryRetryableFailures()
@@ -750,9 +917,12 @@ final class AutomaticBackupCoordinator: ObservableObject {
     /// remembered like one picked from Home, so a re-pick keeps its keys.
     func reuploadFolder(_ folderURL: URL) async throws -> ManualRunOutcome {
         guard canReupload else { return noteManual(.reupload, .nothingToDo) }
-        // Walks the whole tree, so it runs off the main actor.
+        // Walks the whole tree, so it runs off the main actor. Media Types and
+        // Only Back Up After Date apply here as they do to Pick Folder.
+        let mediaFilter = preferences.mediaFilter
+        let cutoffDate = preferences.backupCutoffDate
         let sources = try await Task.detached(priority: .userInitiated) {
-            try FolderScanner.sources(inPickedFolder: folderURL)
+            try FolderScanner.sources(inPickedFolder: folderURL, mediaFilter: mediaFilter, cutoffDate: cutoffDate)
         }.value
         guard !sources.isEmpty else { return noteManual(.reupload, .nothingToDo) }
         // Same reason as Re-check: a failed row would otherwise block its source.
@@ -793,11 +963,21 @@ final class AutomaticBackupCoordinator: ObservableObject {
         return outcome
     }
 
+    /// Start background continuation (keep-alive + iOS 26 continued task) right
+    /// away when the user starts a backup, without waiting for the 1 s queue
+    /// throttle, so locking the phone immediately does not miss the foreground
+    /// start window.
+    func refreshBackgroundContinuation() {
+        refreshContinuedBackup()
+        refreshKeepAlive()
+    }
+
     /// Take over the foreground loop for a manually started run, so the queue
     /// keeps draining without the user tapping again.
     private func startForegroundRun(_ sources: [MediaSource], source: AutomaticBackupRunSource) {
         cancelForegroundScan()
         ranForegroundBackup = true
+        refreshBackgroundContinuation()
         let runID = UUID()
         foregroundRunID = runID
         let completedBefore = queue.completedSourceCount
@@ -830,6 +1010,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         let run = AutomaticBackupRunHistory.started(.backgroundProcessing, context: executionContext())
         let startedAt = Date()
         isForeground = false
+        if !continuesInBackground { capBackgroundConcurrency() }
         // Log the resubmission below even though its state has not changed:
         // it is what shows the chain of windows continues.
         loggedScheduleState = nil
@@ -838,10 +1019,13 @@ final class AutomaticBackupCoordinator: ObservableObject {
         if !continuesInBackground { queue.setICloudDownloadsAllowed(false) }
         queue.resumeSystemWork()
         backgroundOperation?.cancel()
+        let runID = UUID()
+        backgroundRunID = runID
+        let completion = BackgroundTaskCompletion()
 
         let operation = Task { @MainActor [weak self, weak task] in
             guard let self else {
-                task?.setTaskCompleted(success: false)
+                if completion.claim() { task?.setTaskCompleted(success: false) }
                 return
             }
             let report = await self.performBackgroundBackup()
@@ -852,13 +1036,18 @@ final class AutomaticBackupCoordinator: ObservableObject {
             if !keepsRunning { AppSessionTracker.note(.background) }
             // iOS may suspend the process as soon as the task completes.
             DiagnosticEventLog.shared.flush()
+            if self.backgroundRunID == runID {
+                self.backgroundOperation = nil
+                self.backgroundRunID = nil
+            }
+            // After an expiry the fallback below may already have told iOS.
+            guard completion.claim() else { return }
             task?.expirationHandler = nil
             task?.setTaskCompleted(success: report.success)
             Self.logger.info("Background-processing window finished; success=\(report.success)")
-            self.backgroundOperation = nil
         }
         backgroundOperation = operation
-        let expire: @Sendable () -> Void = { [weak self] in
+        let expire: @Sendable () -> Void = { [weak self, weak task] in
             let elapsed = Int(Date().timeIntervalSince(startedAt).rounded())
             Self.logger.notice("iOS expired the background-processing window; requeuing unfinished uploads")
             DiagnosticEventLog.shared.record(
@@ -866,16 +1055,187 @@ final class AutomaticBackupCoordinator: ObservableObject {
                 "iOS ended the background processing window after \(elapsed) s; unfinished work stays queued",
                 level: .warning
             )
+            DiagnosticEventLog.shared.flush()
             operation.cancel()
+            // Schedule the safety completion off the main actor and regardless
+            // of `continuesInBackground`: if the main actor is busy in a full
+            // library scan or snapshot write, iOS still gets the window back
+            // before suspending the process with the task still open.
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + .nanoseconds(Int(Self.expirationGrace))
+            ) { [weak task] in
+                guard completion.claim() else { return }
+                DiagnosticEventLog.shared.record(
+                    "scheduler",
+                    "The cancelled background run had not finished \(Self.expirationGrace / 1_000_000_000) s after iOS ended the window, so the window was handed back without it",
+                    level: .warning
+                )
+                DiagnosticEventLog.shared.flush()
+                task?.expirationHandler = nil
+                task?.setTaskCompleted(success: false)
+            }
             Task { @MainActor [weak self] in
                 // The queue keeps going when a continued backup holds the app.
                 guard let self, !self.continuesInBackground else { return }
+                // Pause the queue and disarm the preparation guard before the
+                // cancelled run unwinds.
                 self.queue.suspendForBackgroundExpiration()
+                AppSessionTracker.note(.background)
+                DiagnosticEventLog.shared.flush()
             }
         }
         task.expirationHandler = expire
         // iOS may already have expired the window while this hop was queued.
         window.adopt(expire)
+    }
+
+    /// How long a cancelled run gets to finish after iOS ends its window,
+    /// before the window is handed back without it.
+    static let expirationGrace: UInt64 = 3_000_000_000
+
+    /// A background process keeps local export/hashing at 2 while allowing up
+    /// to `UploadQueue.backgroundTransferSlotLimit` prepared files to stream
+    /// concurrently inside `nsurlsessiond`. Returning to the app restores the
+    /// user's chosen concurrency.
+    private func capBackgroundConcurrency() {
+        queue.setMaxConcurrent(min(preferences.concurrentUploads, ContinuedBackupPolicy.backgroundConcurrencyLimit))
+        queue.setBackgroundTransferLimit(UploadQueue.backgroundTransferSlotLimit)
+    }
+
+    /// Short `BGAppRefreshTask` window (Immich pattern): scan for new photos
+    /// and hand prepared PUTs to `nsurlsessiond` within 20 s, giving time back
+    /// immediately if a `BGProcessingTask` is already running.
+    private func beginRefresh(_ task: BGAppRefreshTask, window: BackgroundWindow) {
+        if backgroundOperation != nil {
+            DiagnosticEventLog.shared.record("scheduler", "iOS granted a background refresh window while a processing window was running, so it yielded to that window")
+            task.setTaskCompleted(success: true)
+            return
+        }
+        DiagnosticEventLog.shared.record("scheduler", "iOS started a short background refresh window")
+        AppSessionTracker.note(.backgroundWork)
+        let run = AutomaticBackupRunHistory.started(.backgroundRefresh, context: executionContext())
+        let startedAt = Date()
+        isForeground = false
+        if !continuesInBackground { capBackgroundConcurrency() }
+        loggedScheduleState = nil
+        updateSchedule()
+        queue.setPreparationGuardArmed(true)
+        if !continuesInBackground { queue.setICloudDownloadsAllowed(false) }
+        queue.resumeSystemWork()
+        let runID = UUID()
+        backgroundRunID = runID
+        let completion = BackgroundTaskCompletion()
+
+        let operation = Task { @MainActor [weak self, weak task] in
+            guard let self else {
+                if completion.claim() { task?.setTaskCompleted(success: false) }
+                return
+            }
+            let report = await self.performBackgroundBackup(
+                settlementDeadline: startedAt.addingTimeInterval(Self.refreshBudget),
+                handoffOnly: true
+            )
+            let keepsRunning = self.isForeground || self.continuesInBackground
+            if !keepsRunning, !self.queue.isIdle {
+                self.queue.suspendForBackgroundExpiration()
+            }
+            AutomaticBackupRunHistory.finished(run, success: report.success, summary: report.summary)
+            self.queue.setPreparationGuardArmed(keepsRunning)
+            if !keepsRunning { AppSessionTracker.note(.background) }
+            DiagnosticEventLog.shared.flush()
+            if self.backgroundRunID == runID {
+                self.backgroundOperation = nil
+                self.backgroundRunID = nil
+            }
+            guard completion.claim() else { return }
+            task?.expirationHandler = nil
+            task?.setTaskCompleted(success: report.success)
+        }
+        backgroundOperation = operation
+        let expire: @Sendable () -> Void = { [weak self, weak task] in
+            let elapsed = Int(Date().timeIntervalSince(startedAt).rounded())
+            DiagnosticEventLog.shared.record(
+                "scheduler",
+                "iOS ended the background refresh window after \(elapsed) s; unfinished work stays queued",
+                level: .warning
+            )
+            DiagnosticEventLog.shared.flush()
+            operation.cancel()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + .nanoseconds(Int(Self.expirationGrace))
+            ) { [weak task] in
+                guard completion.claim() else { return }
+                DiagnosticEventLog.shared.flush()
+                task?.expirationHandler = nil
+                task?.setTaskCompleted(success: false)
+            }
+            Task { @MainActor [weak self] in
+                guard let self, !self.continuesInBackground else { return }
+                self.queue.suspendForBackgroundExpiration()
+                AppSessionTracker.note(.background)
+                DiagnosticEventLog.shared.flush()
+            }
+        }
+        task.expirationHandler = expire
+        window.adopt(expire)
+    }
+
+    /// Triggered by `SignificantLocationWakeMonitor` when the user moves a
+    /// significant distance (e.g., arriving home). Spends a short background
+    /// task scanning for new photos and handing prepared PUTs to `nsurlsessiond`.
+    private func handleSignificantLocationWake() {
+        guard preferences.significantLocationWake,
+              UIApplication.shared.applicationState != .active,
+              !continuesInBackground,
+              backgroundOperation == nil,
+              scheduleBlocker == nil else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastLocationWakeAt) >= Self.minimumLocationWakeInterval else { return }
+        lastLocationWakeAt = now
+
+        let taskBox = BackgroundTaskBox()
+        let completion = BackgroundTaskCompletion()
+        let endTask: @Sendable () -> Void = {
+            guard completion.claim() else { return }
+            Task { @MainActor in
+                let id = taskBox.take()
+                if id != .invalid { UIApplication.shared.endBackgroundTask(id) }
+            }
+        }
+        let runID = UUID()
+        backgroundRunID = runID
+        let operation = Task { @MainActor [weak self] in
+            guard let self else { endTask(); return }
+            let run = AutomaticBackupRunHistory.started(.locationWake, context: self.executionContext())
+            self.isForeground = false
+            self.capBackgroundConcurrency()
+            AppSessionTracker.note(.backgroundWork)
+            self.queue.setPreparationGuardArmed(true)
+            self.queue.setICloudDownloadsAllowed(false)
+            self.queue.resumeSystemWork()
+            let report = await self.performBackgroundBackup(
+                settlementDeadline: Date().addingTimeInterval(Self.refreshBudget),
+                handoffOnly: true
+            )
+            let keepsRunning = self.isForeground || self.continuesInBackground
+            if !keepsRunning, !self.queue.isIdle {
+                self.queue.suspendForBackgroundExpiration()
+            }
+            AutomaticBackupRunHistory.finished(run, success: report.success, summary: report.summary)
+            self.queue.setPreparationGuardArmed(keepsRunning)
+            if !keepsRunning { AppSessionTracker.note(.background) }
+            DiagnosticEventLog.shared.flush()
+            if self.backgroundRunID == runID {
+                self.backgroundOperation = nil
+                self.backgroundRunID = nil
+            }
+            endTask()
+        }
+        backgroundOperation = operation
+        taskBox.set(UIApplication.shared.beginBackgroundTask(withName: "PhotosBackup.LocationWake") {
+            operation.cancel()
+            endTask()
+        })
     }
 
     static func describeInterval(_ seconds: TimeInterval) -> String {
@@ -907,7 +1267,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
             return nil
         }
         var marks: [String: String] = [:]
-        PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil).enumerateObjects { asset, _, _ in
+        PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: .includingBurstFrames).enumerateObjects { asset, _, _ in
             marks[asset.localIdentifier] = asset.editMark
         }
         let recheck = queue.assetsNeedingRecheck(editMarks: marks)
@@ -934,10 +1294,15 @@ final class AutomaticBackupCoordinator: ObservableObject {
     ///     carries on with the queue anyway.
     private func performBackgroundBackup(settlementDeadline: Date? = nil,
                                          requiresAutomaticBackup: Bool = true,
-                                         waitsForUploads: Bool = true) async -> BackgroundRunReport {
+                                         waitsForUploads: Bool = true,
+                                         handoffOnly: Bool = false) async -> BackgroundRunReport {
         await photos.start()
+        if Task.isCancelled { return finish(.init(success: false, summary: "iOS ended the window")) }
         _ = await network.waitForInitialStatus()
+        if Task.isCancelled { return finish(.init(success: false, summary: "iOS ended the window")) }
         applyNetworkPolicy()
+        applyPowerPolicy()
+        applyDailyLimitPolicy()
 
         // A user pause is durable and must not be bypassed by a scheduled run.
         guard !queue.isUserPaused else {
@@ -952,8 +1317,26 @@ final class AutomaticBackupCoordinator: ObservableObject {
             return finish(.init(success: false,
                                 summary: decision.pauseReason ?? "The connection policy does not allow uploads"))
         }
+        let powerDecision = PowerPolicy.decision(
+            onlyWhileCharging: preferences.onlyWhileCharging,
+            minimumBatteryPercent: preferences.minimumBatteryPercent,
+            status: power.status
+        )
+        guard powerDecision.allowsUploads else {
+            return finish(.init(success: true,
+                                summary: powerDecision.pauseReason ?? "Paused by battery settings"))
+        }
+        let dailyDecision = DailyUploadBudget.decision(
+            limitBytes: preferences.dailyUploadLimitBytes,
+            usedTodayBytes: dailyBudget.usedTodayBytes
+        )
+        guard dailyDecision.allowsUploads else {
+            return finish(.init(success: true,
+                                summary: dailyDecision.pauseReason ?? "Daily upload limit reached"))
+        }
 
         await albums.refresh()
+        if Task.isCancelled { return finish(.init(success: false, summary: "iOS ended the window")) }
         guard albums.canRead else {
             return finish(.init(success: false,
                                 summary: "No photo library access (\(DiagnosticReportBuilder.photoAuthorization()))"))
@@ -963,9 +1346,12 @@ final class AutomaticBackupCoordinator: ObservableObject {
         // handle), so without this a network blip parks those items forever.
         let released = queue.retryRetryableFailures()
         let failuresBefore = queue.failedCount
-        let scan = libraryChanges.scan(albums: albums,
-                                       selectedAlbumIDs: preferences.selectedAlbumIDs,
-                                       accountIdentifier: account.status.email)
+        let scan = await libraryChanges.scan(albums: albums,
+                                             selectedAlbumIDs: preferences.selectedAlbumIDs,
+                                             accountIdentifier: account.status.email,
+                                             mediaFilter: preferences.mediaFilter,
+                                             cutoffDate: preferences.backupCutoffDate)
+        if Task.isCancelled { return finish(.init(success: false, summary: "iOS ended the window")) }
         // An edited asset already has a completion recorded against its
         // identifier, so the dedup below would drop it. Release those first;
         // the worker's hash lookup still short-circuits anything whose bytes
@@ -983,7 +1369,9 @@ final class AutomaticBackupCoordinator: ObservableObject {
         let backedUpBefore = queue.completedSourceCount
         let settled: Bool
         if waitsForUploads {
-            settled = await queue.waitUntilSettled(until: settlementDeadline)
+            settled = handoffOnly
+                ? await queue.waitUntilBackgroundHandoff(until: settlementDeadline)
+                : await queue.waitUntilSettled(until: settlementDeadline)
         } else {
             settled = true
         }
@@ -1053,6 +1441,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         let run = AutomaticBackupRunHistory.started(.shortcut, context: executionContext())
         if !appActive {
             isForeground = false
+            if !continuesInBackground { capBackgroundConcurrency() }
             AppSessionTracker.note(.backgroundWork)
             queue.setPreparationGuardArmed(true)
             if !continuesInBackground { queue.setICloudDownloadsAllowed(false) }
@@ -1062,7 +1451,8 @@ final class AutomaticBackupCoordinator: ObservableObject {
         let report = await performBackgroundBackup(
             settlementDeadline: startedAt.addingTimeInterval(Self.shortcutBudget),
             requiresAutomaticBackup: false,
-            waitsForUploads: !appActive
+            waitsForUploads: !appActive,
+            handoffOnly: !appActive
         )
         // In the background the process is suspended once the action returns.
         // Requeue whatever has not reached iOS's transfer service, so it resumes
@@ -1125,6 +1515,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         // wake like the open app and leave the queue as it is.
         if !isForeground, !continuesInBackground {
             AppSessionTracker.note(.backgroundWork)
+            capBackgroundConcurrency()
             // Filter before restoration so `activateAccount`'s internal pump
             // cannot start fresh exports, and pause network so nothing pumps
             // before the real policy is applied below.
@@ -1212,7 +1603,9 @@ extension AutomaticBackupCoordinator {
             userPaused: queue.isUserPaused,
             halted: queue.haltReason != nil,
             networkPaused: queue.networkPauseReason != nil,
-            systemPaused: queue.systemPauseReason != nil
+            systemPaused: queue.systemPauseReason != nil,
+            powerPaused: queue.powerPauseReason != nil,
+            dailyLimitPaused: queue.dailyLimitPauseReason != nil
         )
     }
 
@@ -1230,7 +1623,35 @@ extension AutomaticBackupCoordinator {
             return
         }
         if session.isActive {
-            guard queueCanMoveOnItsOwn else { return endContinuedBackup(session) }
+            if !queueCanMoveOnItsOwn {
+                let transientNetworkPause = !queue.isIdle && queue.hasWorkableItems
+                    && !queue.isUserPaused && queue.haltReason == nil && queue.systemPauseReason == nil
+                    && account.status.isUsable && queue.networkPauseReason != nil
+                if transientNetworkPause {
+                    let since = continuedUnwantedSince ?? Date()
+                    continuedUnwantedSince = since
+                    let remaining = ContinuedBackupPolicy.pauseGrace - Date().timeIntervalSince(since)
+                    if remaining > 0 {
+                        let progress = ContinuedBackupProgress(settledSinceStart: queue.settledRowCount - session.settledAtStart,
+                                                               unfinished: queue.activeCount)
+                        session.update(progress, subtitle: progress.subtitle(waitingFor: queue.networkPauseReason))
+                        continuedGraceCheck?.cancel()
+                        continuedGraceCheck = Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000) + 500_000_000)
+                            guard !Task.isCancelled else { return }
+                            self?.refreshContinuedBackup()
+                        }
+                        return
+                    }
+                }
+                continuedUnwantedSince = nil
+                continuedGraceCheck?.cancel()
+                continuedGraceCheck = nil
+                return endContinuedBackup(session)
+            }
+            continuedUnwantedSince = nil
+            continuedGraceCheck?.cancel()
+            continuedGraceCheck = nil
             let progress = ContinuedBackupProgress(settledSinceStart: queue.settledRowCount - session.settledAtStart,
                                                    unfinished: queue.activeCount)
             let waiting = queue.rateLimitPauseReason == nil ? nil : "Waiting: Google asked the app to slow down"
@@ -1273,6 +1694,9 @@ extension AutomaticBackupCoordinator {
     #if compiler(>=6.2)
     @available(iOS 26.0, *)
     private func endContinuedBackup(_ session: ContinuedBackupSession) {
+        continuedUnwantedSince = nil
+        continuedGraceCheck?.cancel()
+        continuedGraceCheck = nil
         let idle = queue.isIdle
         let reason = idle ? "nothing is left to back up" : (queue.pauseReason ?? "nothing can move on its own")
         DiagnosticEventLog.shared.record("scheduler", "Ended the background continuation: \(reason)")
@@ -1299,6 +1723,9 @@ extension AutomaticBackupCoordinator {
     /// Runs before iOS is told the task is over; unfinished work is requeued
     /// the same way as when a processing window expires.
     private func continuedBackupExpired() {
+        continuedUnwantedSince = nil
+        continuedGraceCheck?.cancel()
+        continuedGraceCheck = nil
         continuedRetryAfter = Date().addingTimeInterval(60)
         var lastItem = "no item had finished yet"
         #if compiler(>=6.2)
@@ -1306,12 +1733,18 @@ extension AutomaticBackupCoordinator {
             lastItem = "the last item finished \(Int(Date().timeIntervalSince(finished).rounded())) s earlier"
         }
         #endif
+        let thermal = ProcessInfo.processInfo.thermalState
         DiagnosticEventLog.shared.record(
             "scheduler",
-            "iOS ended the background continuation — Stop in the Live Activity, or iOS needed the CPU, memory or temperature headroom back; \(lastItem); \(DiagnosticProcessInfo.thermal(ProcessInfo.processInfo.thermalState)) thermal state. Unfinished work stays queued",
+            "iOS ended the background continuation — Stop in the Live Activity, or iOS needed the CPU, memory or temperature headroom back; \(lastItem); \(DiagnosticProcessInfo.thermal(thermal)) thermal state. Unfinished work stays queued",
             level: .warning
         )
-        // The keep-alive, when on, carries the queue on without the task.
+        // Respect thermal backpressure even when the keep-alive is on, so the
+        // app does not keep grinding while iOS says the phone is overheating.
+        if keepAlive.isRunning, thermal == .serious || thermal == .critical {
+            stopKeepAlive(because: "iOS reported \(DiagnosticProcessInfo.thermal(thermal)) thermal state")
+        }
+        // The keep-alive, when still on, carries the queue on without the task.
         if !keepAlive.isRunning {
             finishContinuedRun(success: false, ending: "iOS ended it")
             if UIApplication.shared.applicationState != .active {
@@ -1342,8 +1775,8 @@ extension AutomaticBackupCoordinator {
                                                queueCanMoveOnItsOwn: queueCanMoveOnItsOwn,
                                                accountUsable: account.status.isUsable)
         guard wanted else {
-            guard keepAlive.isRunning else { return }
-            let final = !preferences.keepAliveEnabled || queue.isIdle || !account.status.isUsable
+            guard keepAlive.mode != nil else { return }
+            let final = !preferences.keepAliveEnabled || queue.isIdle || queue.isUserPaused || !account.status.isUsable
             // A pause that can lift by itself (the network dropping for a
             // moment, a re-check of the connection) must not end the
             // keep-alive at once: it cannot be restarted from the background.
@@ -1363,6 +1796,7 @@ extension AutomaticBackupCoordinator {
             }
             let reason = !preferences.keepAliveEnabled ? "it was turned off"
                 : queue.isIdle ? "nothing is left to back up"
+                : queue.isUserPaused ? "you paused backup"
                 : !account.status.isUsable ? "the account needs attention"
                 : "\(queue.pauseReason ?? "nothing could move on its own") for \(Int(KeepAlivePolicy.pauseGrace)) s"
             stopKeepAlive(because: reason)
@@ -1372,7 +1806,7 @@ extension AutomaticBackupCoordinator {
         keepAliveGraceCheck?.cancel()
         keepAliveGraceCheck = nil
         let mode = preferences.keepAliveMode
-        guard keepAlive.mode != mode,
+        guard keepAlive.mode != mode || !keepAlive.isRunning,
               KeepAlivePolicy.canStart(isForeground: UIApplication.shared.applicationState == .active) else { return }
         if let retryAfter = keepAliveRetryAfter, Date() < retryAfter { return }
         do {
@@ -1430,7 +1864,32 @@ extension AutomaticBackupCoordinator {
         keepAliveGraceCheck = nil
         keepAlive.stop()
         DiagnosticEventLog.shared.record("keepalive", "Stopped the keep-alive: \(reason)")
+        // If stopping in the background with work still running (such as the
+        // 12-hour limit or an expired pause grace), requeue non-background
+        // tasks cleanly instead of letting iOS freeze them mid-export.
+        if UIApplication.shared.applicationState != .active, !continuesInBackground, !queue.isIdle {
+            queue.suspendForBackgroundExpiration()
+        }
         handBackToIOSIfNothingHoldsTheApp(success: queue.isIdle, ending: reason)
+    }
+
+    /// Another app temporarily took over audio. Disarm the preparation guard
+    /// and note the app as backgrounded so a jetsam during a long phone call
+    /// does not falsely penalize in-flight items as crashes.
+    private func keepAliveSuspended(_ reason: String) {
+        updateScreenSleep()
+        guard UIApplication.shared.applicationState != .active, !continuesInBackground else { return }
+        settleIntoSuspension()
+        DiagnosticEventLog.shared.flush()
+    }
+
+    /// Silent audio resumed after an interruption or audio route change.
+    private func keepAliveResumed() {
+        updateScreenSleep()
+        guard UIApplication.shared.applicationState != .active else { return }
+        queue.setPreparationGuardArmed(true)
+        queue.setICloudDownloadsAllowed(true)
+        AppSessionTracker.note(.backgroundWork)
     }
 
     /// iOS stopped the keep-alive from outside, such as a call taking the
@@ -1458,7 +1917,9 @@ extension AutomaticBackupCoordinator {
 
     var keepAliveStatus: String {
         guard preferences.keepAliveEnabled else { return "off" }
-        if let mode = keepAlive.mode { return "\(mode.title), running" }
+        if let mode = keepAlive.mode {
+            return keepAlive.isRunning ? "\(mode.title), running" : "\(mode.title), interrupted"
+        }
         return "\(preferences.keepAliveMode.title), idle"
     }
 
@@ -1492,6 +1953,41 @@ extension AutomaticBackupCoordinator {
 /// Bridges the gap between a `BGProcessingTask` arriving on a system queue and
 /// the coordinator taking it over on the main actor. An expiration that lands
 /// inside that gap is remembered and replayed to the real handler.
+/// Lets exactly one of a window's two endings, the run finishing or the expiry
+/// fallback, tell iOS the task is complete.
+final class BackgroundTaskCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    /// True for the first caller only.
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !claimed else { return false }
+        claimed = true
+        return true
+    }
+}
+
+private final class BackgroundTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    func set(_ id: UIBackgroundTaskIdentifier) {
+        lock.lock()
+        self.id = id
+        lock.unlock()
+    }
+
+    func take() -> UIBackgroundTaskIdentifier {
+        lock.lock()
+        defer { lock.unlock() }
+        let current = id
+        id = .invalid
+        return current
+    }
+}
+
 final class BackgroundWindow: @unchecked Sendable {
     private let lock = NSLock()
     private var expired = false

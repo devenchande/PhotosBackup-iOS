@@ -154,6 +154,11 @@ struct PhotosUploader {
                     // covers the original. Settle the row.
                     DiagnosticEventLog.shared.record("upload", "A video had no separate original to back up, so its row finished without uploading")
                     return .alreadyBackedUp(mediaKey: "")
+                } catch MediaExporter.Failure.noPhotoOriginal {
+                    // The edit was reverted, so the row for the asset already
+                    // covers the original. Settle the row.
+                    DiagnosticEventLog.shared.record("upload", "A photo had no separate original to back up, so its row finished without uploading")
+                    return .alreadyBackedUp(mediaKey: "")
                 }
                 if media.byteCount >= largeItemThreshold {
                     DiagnosticEventLog.shared.record(
@@ -180,6 +185,8 @@ struct PhotosUploader {
                 } else if case .portraitOriginal = source {
                     name = "\(media.filename) (Portrait original)"
                 } else if case .videoOriginal = source {
+                    name = "\(media.filename) (original)"
+                } else if case .photoOriginal = source {
                     name = "\(media.filename) (original)"
                 } else {
                     name = media.filename
@@ -303,7 +310,8 @@ struct PhotosUploader {
             guard options.filesIntoAlbums, !outcome.mediaKey.isEmpty else { return outcome }
             let names: [String]
             switch source {
-            case .asset(let identifier), .portraitOriginal(let identifier), .videoOriginal(let identifier):
+            case .asset(let identifier), .portraitOriginal(let identifier), .videoOriginal(let identifier),
+                 .photoOriginal(let identifier):
                 names = GoogleAlbumFiler.localAlbumNames(forAssetIdentifier: identifier)
             case .folderFile(let folderID, let relativePath):
                 names = PickedFolderStore.shared.albumName(folderID: folderID, relativePath: relativePath).map { [$0] } ?? []

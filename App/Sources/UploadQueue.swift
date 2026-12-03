@@ -9,6 +9,8 @@ struct UploadOptions: Equatable, Sendable {
     /// Background processing must never spend its short CPU window downloading
     /// a cloud-only PhotoKit resource. Foreground work may opt back in.
     var allowsICloudDownload = true
+    /// Set per row from `UploadItem.forcesUpload`, never queue-wide.
+    var skipsDuplicateCheck = false
     /// File each library photo into a Google Photos album named after every
     /// iOS album holding it, creating the album the first time.
     var filesIntoAlbums = false
@@ -44,6 +46,10 @@ struct UploadItem: Identifiable, Equatable, Sendable {
             case .exporting, .hashing, .checkingDuplicate, .uploading, .finalizing, .addingToAlbum: return true
             default: return false
             }
+        }
+        var isUploading: Bool {
+            if case .uploading = self { return true }
+            return false
         }
         /// 0…1 for a progress bar; nil where there is nothing meaningful to show.
         var fraction: Double? {
@@ -124,6 +130,7 @@ private extension MediaSource {
         case .livePhotoMotion(let identifier): return UploadQueue.motionKeyPrefix + identifier
         case .editBase(let identifier): return UploadQueue.editBaseKeyPrefix + identifier
         case .portraitOriginal(let identifier): return UploadQueue.portraitOriginalKeyPrefix + identifier
+        case .photoOriginal(let identifier): return UploadQueue.photoOriginalKeyPrefix + identifier
         case .folderFile(let folderID, let relativePath): return "folder:\(folderID)/\(relativePath)"
         case .videoOriginal(let identifier): return UploadQueue.videoOriginalKeyPrefix + identifier
         }
@@ -141,6 +148,11 @@ private extension MediaSource {
 
     var isVideoOriginal: Bool {
         if case .videoOriginal = self { return true }
+        return false
+    }
+
+    var isPhotoOriginal: Bool {
+        if case .photoOriginal = self { return true }
         return false
     }
 
@@ -183,6 +195,10 @@ final class UploadQueue: ObservableObject {
     @Published private(set) var haltReason: String?
     /// Non-nil while the selected connection policy does not permit uploads.
     @Published private(set) var networkPauseReason: String?
+    /// Non-nil while the selected charging / battery policy pauses uploads.
+    @Published private(set) var powerPauseReason: String?
+    /// Non-nil once uploads have reached the user's daily data limit.
+    @Published private(set) var dailyLimitPauseReason: String?
     /// Set when iOS ends a background execution window before the queue drains.
     @Published private(set) var systemPauseReason: String?
     /// Set while Google refuses requests for going over its per-minute limit
@@ -216,6 +232,13 @@ final class UploadQueue: ObservableObject {
 
     /// Called once when Google refuses the credential, so the account state can follow.
     var onCredentialRejected: ((Error) -> Void)?
+    /// Called when an item finishes an actual file upload (not a duplicate-check hit)
+    /// with the number of bytes transferred, so the daily upload budget can track it.
+    var onBytesUploaded: ((Int64) -> Void)?
+    /// Reports whether the background URL session has already persisted a
+    /// completed transfer result for a row, so relaunch drains only attach to
+    /// finished transfers rather than spinning on unrelated in-flight uploads.
+    var hasCompletedBackgroundTransfer: ((UUID) -> Bool)?
 
     /// How many uploads the user may run at once. Bounded at the top because
     /// each in-flight item stages a full-size copy on disk and hashes it end to
@@ -223,8 +246,21 @@ final class UploadQueue: ObservableObject {
     /// session's per-host connection limit is fixed when that session is
     /// created — going wider than that limit would not widen the transfers.
     static let concurrencyRange = 1...10
+    /// How many prepared uploads a background window may hand to iOS's
+    /// background URL session at once while keeping local export/hashing at
+    /// `maxConcurrent` (2). Fits within `httpMaximumConnectionsPerHost` (10).
+    static let backgroundTransferSlotLimit = 8
+    /// Soft cap on staged bytes across background transfers handed to iOS at
+    /// once, so a short window cannot fill the disk preparing huge videos.
+    /// Always permits at least one item even when a single video exceeds this.
+    static let backgroundStagingByteBudget: Int64 = 512 * 1024 * 1024
 
     private(set) var maxConcurrent: Int
+    /// When non-nil, rows actively transferring in iOS's background URLSession
+    /// count against this transfer cap (and `backgroundStagingByteLimit`)
+    /// rather than occupying one of the `maxConcurrent` local export/hash slots.
+    private(set) var maxBackgroundTransfers: Int?
+    private var backgroundStagingByteLimit: Int64 = UploadQueue.backgroundStagingByteBudget
     let maxAttempts: Int
     private let worker: UploadWorker
     private let sleeper: @Sendable (Double) async -> Void
@@ -390,6 +426,8 @@ final class UploadQueue: ObservableObject {
         haltReason
             ?? (isUserPaused ? "You paused backup. Tap Resume to continue." : nil)
             ?? networkPauseReason
+            ?? powerPauseReason
+            ?? dailyLimitPauseReason
             ?? systemPauseReason
             ?? rateLimitPauseReason
     }
@@ -558,6 +596,18 @@ final class UploadQueue: ObservableObject {
         pump()
     }
 
+    /// Decouple background URLSession transfer slots from local export/hash
+    /// slots (`maxConcurrent`) so a short background window can prepare a
+    /// bounded batch and hand them to `nsurlsessiond` without waiting for each
+    /// network upload to finish first. Pass `nil` to return to coupled slots.
+    func setBackgroundTransferLimit(_ limit: Int?, stagingByteBudget: Int64 = backgroundStagingByteBudget) {
+        let clamped = limit.map { Self.clampedConcurrency($0) }
+        guard clamped != maxBackgroundTransfers || stagingByteBudget != backgroundStagingByteLimit else { return }
+        maxBackgroundTransfers = clamped
+        backgroundStagingByteLimit = max(0, stagingByteBudget)
+        pump()
+    }
+
     /// Stop scheduling new work without throwing away queue state or staged
     /// files. The pause is durable: it survives the queue draining and a
     /// relaunch, and only an explicit resume or stop clears it. Anything else
@@ -657,6 +707,7 @@ final class UploadQueue: ObservableObject {
                 || $0.hasPrefix(Self.portraitOriginalKeyPrefix)
                 || $0.hasPrefix(Self.videoOriginalKeyPrefix)
                 || $0.hasPrefix(Self.editStateKeyPrefix)
+                || $0.hasPrefix(Self.photoOriginalKeyPrefix)
         }.count
     }
 
@@ -742,6 +793,8 @@ final class UploadQueue: ObservableObject {
     /// Ledger prefix of an edited video's original, keyed by asset.
     nonisolated static let videoOriginalKeyPrefix = "videooriginal:"
 
+    /// Ledger prefix of an edited photo's unedited original, keyed by asset.
+    nonisolated static let photoOriginalKeyPrefix = "photooriginal:"
     /// Ledger prefix of a Live Photo motion, keyed by its asset identifier.
     nonisolated static let motionKeyPrefix = "motion:"
 
@@ -835,6 +888,43 @@ final class UploadQueue: ObservableObject {
         let enqueued = enqueue(sources, skippingExisting: true, forcingUpload: true).count
         if marked > 0 { persistNow() }
         return marked + enqueued
+    }
+
+    /// Merge exported completion ledger keys into the connected account's
+    /// durable history (issue #34), dropping any non-running queued/failed
+    /// rows whose source is now known backed up. Returns how many new keys
+    /// were added.
+    @discardableResult
+    func importCompletedSourceKeys(_ keys: [String]) -> Int {
+        let fresh = Array(Set(keys.filter { !$0.isEmpty && !completedSourceKeys.contains($0) })).sorted()
+        guard !fresh.isEmpty else { return 0 }
+        completedSourceKeys.formUnion(fresh)
+        if let accountIdentifier, let persistence, persistence.storesCompletionLedgerSeparately {
+            do {
+                try persistence.recordCompletedSourceKeys(fresh, for: accountIdentifier)
+                if completionLedgerHealthy { persistenceWarning = nil }
+            } catch {
+                completionLedgerHealthy = false
+                persistenceWarning = "Upload completion could not be saved: \(error.localizedDescription)"
+            }
+        }
+        let freshSet = Set(fresh)
+        var dropped = 0
+        items.removeAll { item in
+            guard running[item.id] == nil,
+                  let key = item.source.queueDeduplicationKey,
+                  freshSet.contains(key) else { return false }
+            dropped += 1
+            return true
+        }
+        if dropped > 0 { rebuildDerivedState() }
+        persistNow()
+        DiagnosticEventLog.shared.record(
+            "queue",
+            "Imported \(fresh.count) backed-up history record\(fresh.count == 1 ? "" : "s")"
+                + (dropped > 0 ? " and removed \(dropped) matching queued item\(dropped == 1 ? "" : "s")" : "")
+        )
+        return fresh.count
     }
 
     /// Select and restore the durable queue for the connected account. A queue
@@ -962,6 +1052,36 @@ final class UploadQueue: ObservableObject {
         else { cancelRunningForRequeue(includingBackgroundTransfers: true) }
     }
 
+    /// Apply the user-selected charging / battery policy (issue #14). Pauses
+    /// new work and requeues local preparation without cancelling transfers
+    /// already handed off to iOS.
+    func setPowerAccess(allowed: Bool, pauseReason: String? = nil) {
+        let nextReason = allowed ? nil : (pauseReason ?? "Paused by battery settings")
+        guard powerPauseReason != nextReason else { return }
+        powerPauseReason = nextReason
+        DiagnosticEventLog.shared.record(
+            "queue",
+            allowed ? "Power policy allows uploads" : "Power policy paused uploads: \(nextReason ?? "unknown")"
+        )
+        if allowed { pump() }
+        else { cancelRunningForRequeue(includingBackgroundTransfers: false) }
+    }
+
+    /// Apply the user-selected daily upload data limit (issue #14). Stops
+    /// starting new uploads once the limit is reached without cancelling
+    /// transfers already handed off to iOS.
+    func setDailyLimitAccess(allowed: Bool, pauseReason: String? = nil) {
+        let nextReason = allowed ? nil : (pauseReason ?? "Daily upload limit reached")
+        guard dailyLimitPauseReason != nextReason else { return }
+        dailyLimitPauseReason = nextReason
+        DiagnosticEventLog.shared.record(
+            "queue",
+            allowed ? "Daily upload budget allows uploads" : "Daily upload budget paused uploads: \(nextReason ?? "unknown")"
+        )
+        if allowed { pump() }
+        else { cancelRunningForRequeue(includingBackgroundTransfers: false) }
+    }
+
     /// Arm the crash-loop guard while the app executes with iOS's blessing —
     /// open, or inside a background window — and disarm it when the process is
     /// about to be suspended. A suspended process can be killed at any moment
@@ -1037,12 +1157,40 @@ final class UploadQueue: ObservableObject {
         while !isIdle {
             if Task.isCancelled { return false }
             if let deadline, Date() >= deadline { return false }
-            if networkPauseReason != nil || systemPauseReason != nil { return false }
+            if networkPauseReason != nil || powerPauseReason != nil
+                || dailyLimitPauseReason != nil || systemPauseReason != nil { return false }
             if isUserPaused && running.isEmpty { return false }
             if running.isEmpty && !hasWorkableItems {
                 return haltReason == nil
             }
             try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return haltReason == nil
+    }
+
+    /// For short background windows (`BGAppRefreshTask`, Shortcuts, location
+    /// wakes): prepare and hand off uploads to iOS's background URLSession,
+    /// returning as soon as the queue settles OR the background transfer cap /
+    /// staging byte budget is full with no local preparations still running.
+    func waitUntilBackgroundHandoff(until deadline: Date? = nil) async -> Bool {
+        while !isIdle {
+            if Task.isCancelled { return false }
+            if let deadline, Date() >= deadline { return false }
+            if networkPauseReason != nil || powerPauseReason != nil
+                || dailyLimitPauseReason != nil || systemPauseReason != nil { return false }
+            if isUserPaused && running.isEmpty { return false }
+            if running.isEmpty && !hasWorkableItems {
+                return haltReason == nil
+            }
+            if let transferLimit = maxBackgroundTransfers {
+                let stats = runningSlotCounts()
+                let budgetFull = stats.inBackgroundTransfer >= transferLimit
+                    || (stats.inBackgroundTransfer > 0 && stats.stagedBytes >= backgroundStagingByteLimit)
+                if budgetFull && stats.localActive == 0 {
+                    return haltReason == nil
+                }
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
         }
         return haltReason == nil
     }
@@ -1058,7 +1206,7 @@ final class UploadQueue: ObservableObject {
             guard let prepared = item.checkpoint?.prepared else { return false }
             return prepared.receipt != nil || (running[item.id] != nil && item.state.isWorking)
         }) {
-            if let reason = networkPauseReason ?? systemPauseReason {
+            if let reason = networkPauseReason ?? powerPauseReason ?? systemPauseReason {
                 DiagnosticEventLog.shared.record("queue", "Stopped waiting for upload confirmations: \(reason)")
                 return
             }
@@ -1078,10 +1226,37 @@ final class UploadQueue: ObservableObject {
 
     // MARK: - Scheduling
 
+    private func runningSlotCounts() -> (localActive: Int, inBackgroundTransfer: Int, stagedBytes: Int64) {
+        var inBackgroundTransfer = 0
+        var stagedBytes: Int64 = 0
+        for id in running.keys {
+            guard let index = indexByID[id] else { continue }
+            let item = items[index]
+            if item.checkpoint?.isBackgroundTransfer == true, item.state.isUploading {
+                inBackgroundTransfer += 1
+                stagedBytes += max(0, item.checkpoint?.byteCount ?? item.byteCount)
+            }
+        }
+        return (running.count - inBackgroundTransfer, inBackgroundTransfer, stagedBytes)
+    }
+
+    private func canStartAnotherRow() -> Bool {
+        guard let transferLimit = maxBackgroundTransfers else {
+            return running.count < maxConcurrent
+        }
+        let stats = runningSlotCounts()
+        guard stats.localActive < maxConcurrent else { return false }
+        guard stats.inBackgroundTransfer < transferLimit else { return false }
+        if stats.inBackgroundTransfer > 0, stats.stagedBytes >= backgroundStagingByteLimit {
+            return false
+        }
+        return true
+    }
+
     private func pump() {
-        guard haltReason == nil, networkPauseReason == nil, systemPauseReason == nil,
-              rateLimitPauseReason == nil else { return }
-        while running.count < maxConcurrent, let index = nextStartableIndex() {
+        guard haltReason == nil, networkPauseReason == nil, powerPauseReason == nil,
+              dailyLimitPauseReason == nil, systemPauseReason == nil, rateLimitPauseReason == nil else { return }
+        while canStartAnotherRow(), let index = nextStartableIndex() {
             start(at: index)
         }
     }
@@ -1094,10 +1269,22 @@ final class UploadQueue: ObservableObject {
     private func nextStartableIndex() -> Int? {
         while scanCursor < items.count {
             if items[scanCursor].state == .queued {
-                // A pause still lets a row whose bytes are already moving in an
-                // iOS-owned background transfer come back to collect its result.
-                guard drainsBackgroundCompletionsOnly || isUserPaused else { return scanCursor }
-                if items[scanCursor].checkpoint?.isBackgroundTransfer == true { return scanCursor }
+                // A background-URLSession relaunch only commits transfers whose
+                // PUT has already finished (receipt in checkpoint or stored
+                // result on disk), leaving unrelated in-flight uploads to iOS.
+                if drainsBackgroundCompletionsOnly {
+                    let checkpoint = items[scanCursor].checkpoint
+                    let hasReceipt = checkpoint?.prepared?.receipt != nil
+                    let isBackground = checkpoint?.isBackgroundTransfer == true
+                    let hasStoredResult = hasCompletedBackgroundTransfer?(items[scanCursor].id) ?? true
+                    if hasReceipt || (isBackground && hasStoredResult) { return scanCursor }
+                } else if isUserPaused {
+                    // A pause still lets a row whose bytes are already moving in an
+                    // iOS-owned background transfer come back to collect its result.
+                    if items[scanCursor].checkpoint?.isBackgroundTransfer == true { return scanCursor }
+                } else {
+                    return scanCursor
+                }
             }
             scanCursor += 1
         }
@@ -1140,7 +1327,14 @@ final class UploadQueue: ObservableObject {
             persist()
         case .state(let state):
             guard !items[index].state.isFinished else { return }
+            let wasUploading = items[index].state.isUploading
             setState(state, at: index)
+            // Once a row has handed its file to iOS's background URLSession,
+            // it frees a local export/hash slot so the next item can prepare.
+            if maxBackgroundTransfers != nil, !wasUploading, state.isUploading,
+               items[index].checkpoint?.isBackgroundTransfer == true {
+                pump()
+            }
         case .checkpoint(let checkpoint):
             items[index].checkpoint = checkpoint
             if let checkpoint { items[index].editMark = checkpoint.editMark }
@@ -1159,6 +1353,8 @@ final class UploadQueue: ObservableObject {
         switch outcome {
         case .success(let result):
             let settled: UploadItem.State = { if case .alreadyBackedUp = result { return .alreadyBackedUp } else { return .done } }()
+            let uploadedBytes: Int64
+            if case .uploaded = result { uploadedBytes = max(0, items[index].byteCount) } else { uploadedBytes = 0 }
             items[index].mediaKey = result.mediaKey
             setState(settled, at: index)
             completedSourceKeys.formUnion(completionKeys(for: items[index]))
@@ -1166,6 +1362,7 @@ final class UploadQueue: ObservableObject {
             items[index].checkpoint = nil
             recordCompletion(for: items[index])
             persist()
+            if uploadedBytes > 0 { onBytesUploaded?(uploadedBytes) }
             if let followUps = followUpSources?(items[index].source), !followUps.isEmpty {
                 enqueue(followUps, skippingExisting: true)
             }
@@ -1435,6 +1632,7 @@ final class UploadQueue: ObservableObject {
             let editBase: Bool? = item.source.isEditBase ? true : nil
             let portraitOriginal: Bool? = item.source.isPortraitOriginal ? true : nil
             let videoOriginal: Bool? = item.source.isVideoOriginal ? true : nil
+            let photoOriginal: Bool? = item.source.isPhotoOriginal ? true : nil
             let forceUpload: Bool? = item.forcesUpload ? true : nil
             switch item.state {
             case .alreadyBackedUp, .done:
@@ -1448,6 +1646,7 @@ final class UploadQueue: ObservableObject {
                                            checkpoint: nil, cancelled: true, motion: motion, editBase: editBase,
                                            portraitOriginal: portraitOriginal,
                                            videoOriginal: videoOriginal,
+                                           photoOriginal: photoOriginal,
                                            forceUpload: forceUpload)
             case .failed(let reason, let retryable):
                 return PersistedUploadItem(id: item.id, source: source, name: item.name,
@@ -1457,6 +1656,7 @@ final class UploadQueue: ObservableObject {
                                            interruptedPreparations: interruptions, motion: motion, editBase: editBase,
                                            portraitOriginal: portraitOriginal,
                                            videoOriginal: videoOriginal,
+                                           photoOriginal: photoOriginal,
                                            forceUpload: forceUpload)
             default:
                 // Working and retry-delay states intentionally restore queued.
@@ -1467,6 +1667,7 @@ final class UploadQueue: ObservableObject {
                                            interruptedPreparations: interruptions, motion: motion, editBase: editBase,
                                            portraitOriginal: portraitOriginal,
                                            videoOriginal: videoOriginal,
+                                           photoOriginal: photoOriginal,
                                            forceUpload: forceUpload)
             }
         }
