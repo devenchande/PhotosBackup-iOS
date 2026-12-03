@@ -74,8 +74,6 @@ final class BackupPreferences: ObservableObject {
         static let backUpPortraitOriginals = "backup.portraitOriginals"
         static let backUpVideoOriginals = "backup.videoOriginals"
         static let allowReupload = "backup.allowReupload"
-        static let keepAliveEnabled = "backup.keepAlive.enabled"
-        static let keepAliveMode = "backup.keepAlive.mode"
         static let onlyWhileCharging = "backup.onlyWhileCharging"
         static let minimumBatteryPercent = "backup.minimumBatteryPercent"
         static let significantLocationWake = "backup.significantLocationWake"
@@ -104,10 +102,6 @@ final class BackupPreferences: ObservableObject {
     @Published var backUpPortraitOriginals: Bool { didSet { defaults.set(backUpPortraitOriginals, forKey: Key.backUpPortraitOriginals) } }
     @Published var backUpVideoOriginals: Bool { didSet { defaults.set(backUpVideoOriginals, forKey: Key.backUpVideoOriginals) } }
     @Published var allowReupload: Bool { didSet { defaults.set(allowReupload, forKey: Key.allowReupload) } }
-    /// Keep the app running in the background while work is queued. See
-    /// `BackgroundKeepAlive`.
-    @Published var keepAliveEnabled: Bool { didSet { defaults.set(keepAliveEnabled, forKey: Key.keepAliveEnabled) } }
-    @Published var keepAliveMode: KeepAliveMode { didSet { defaults.set(keepAliveMode.rawValue, forKey: Key.keepAliveMode) } }
     /// Require external power for automatic/background backups and set
     /// `requiresExternalPower` on background processing requests (issue #14).
     @Published var onlyWhileCharging: Bool { didSet { defaults.set(onlyWhileCharging, forKey: Key.onlyWhileCharging) } }

@@ -422,23 +422,37 @@ final class AutomaticBackupCoordinator: ObservableObject {
         )
     }
 
-    /// Whether a re-upload may run: Allow Re-upload is on, and uploads do not
-    /// count against storage quota. Under quota a re-upload is committed as a
-    /// device that uses storage, which is what it exists to get away from, so
-    /// it is refused like the desktop app refuses it. The buttons are hidden or
-    /// disabled in both cases; this keeps any other caller from starting one.
-    var canReupload: Bool { preferences.allowReupload && !preferences.useQuota }
+    /// Queue the unedited original of every edited photo remembered as backed up
+    /// whose original is not recorded yet, when the user opts in (issue #33).
+    func queuePhotoOriginals() async {
+        guard preferences.backUpEditedPhotoOriginals, let email = account.status.email,
+              MediaLibrary.isReadable, queue.persistenceWarning == nil else { return }
+        let completed = queue.completedSourceKeys
+        let identifiers = completed.compactMap { key -> String? in
+            guard key.hasPrefix("asset:") else { return nil }
+            let identifier = String(key.dropFirst("asset:".count))
+            return completed.contains(UploadQueue.photoOriginalKeyPrefix + identifier) ? nil : identifier
+        }
+        guard !identifiers.isEmpty else { return }
+        let originals = await Task.detached(priority: .utility) { () -> [MediaSource] in
+            var found: [MediaSource] = []
+            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: .includingBurstFrames).enumerateObjects { asset, _, _ in
+                if MediaExporter.hasPhotoOriginal(asset) {
+                    found.append(.photoOriginal(localIdentifier: asset.localIdentifier))
+                }
+            }
+            return found
+        }.value
+        guard account.status.email == email, preferences.backUpEditedPhotoOriginals, !originals.isEmpty else { return }
+        let queued = queue.enqueue(originals, skippingExisting: true).count
+        if queued > 0 {
+            DiagnosticEventLog.shared.record(
+                "queue",
+                "Queued the unedited original of \(queued) edited photo\(queued == 1 ? "" : "s")"
+            )
+        }
+    }
 
-    func reuploadSelectedAlbums() async -> ManualRunOutcome {
-        guard canReupload else { return noteManual(.reupload, .nothingToDo) }
-        guard !preferences.selectedAlbumIDs.isEmpty else { return noteManual(.reupload, .noAlbumsSelected) }
-        await albums.refresh()
-        guard albums.canRead else { return noteManual(.reupload, .noLibraryAccess) }
-        let sources = await albums.sources(
-            for: preferences.selectedAlbumIDs,
-            mediaFilter: preferences.mediaFilter,
-            cutoffDate: preferences.backupCutoffDate
-        )
     /// Queue the motion of every Live Photo remembered as backed up whose motion
     /// is not recorded yet, including those backed up before motion was
     /// supported. Runs at each start: the enqueue skips rows already tracked, so
@@ -889,10 +903,18 @@ final class AutomaticBackupCoordinator: ObservableObject {
         return .rechecking(count: total)
     }
 
+    /// Whether a re-upload may run: Allow Re-upload is on, and uploads do not
+    /// count against storage quota. Under quota a re-upload is committed as a
+    /// device that uses storage, which is what it exists to get away from, so
+    /// it is refused like the desktop app refuses it. The buttons are hidden or
+    /// disabled in both cases; this keeps any other caller from starting one.
+    var canReupload: Bool { preferences.allowReupload && !preferences.useQuota }
+
     /// "Re-upload Selected Albums". Uploads the selection again even where
     /// Google already holds the files, so existing backups are committed under
     /// the storage settings in force now.
     func reuploadSelectedAlbums() async -> ManualRunOutcome {
+        guard canReupload else { return noteManual(.reupload, .nothingToDo) }
         guard !preferences.selectedAlbumIDs.isEmpty else { return noteManual(.reupload, .noAlbumsSelected) }
         await albums.refresh()
         guard albums.canRead else { return noteManual(.reupload, .noLibraryAccess) }

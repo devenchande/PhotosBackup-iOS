@@ -14,8 +14,6 @@ struct UploadOptions: Equatable, Sendable {
     /// File each library photo into a Google Photos album named after every
     /// iOS album holding it, creating the album the first time.
     var filesIntoAlbums = false
-    /// Set per row from `UploadItem.forcesUpload`, never queue-wide.
-    var skipsDuplicateCheck = false
 }
 
 /// One row of the activity list.
